@@ -1,142 +1,184 @@
 #!/bin/bash
-#SBATCH --job-name=genotype_qc
-#SBATCH --output=genotype_qc_%j.out
-#SBATCH --error=genotype_qc_%j.err
-#SBATCH --time=08:00:00
-#SBATCH --ntasks=1
-#SBATCH --cpus-per-task=4
-#SBATCH --mem=16G
 
-# Generalised PLINK 1.9 quality-control workflow.
-# Usage: bash 01_genotype_quality_control.sh <input_prefix> <output_directory>
-#
-# Before the second section is run, provide:
-#   lists/heterozygosity_fail.txt  FID and IID for heterozygosity exclusions
-#   lists/high_ld_hg19.txt         PLINK range file of recognised high-LD regions
-#   lists/related_remove.txt       one FID and IID selected from each related pair
+# Name of analysis: Genome-wide genotype quality control and relatedness assessment
+# Data needed:
+#   genotype_data.bed
+#   genotype_data.bim
+#   genotype_data.fam  (case-control phenotype must be coded)
+#   high_ld_regions.txt
+#   genotype_heterozygosity_qc.R
+#   plink
+#   R with ggplot2
 
 set -euo pipefail
 
-INPUT_PREFIX=${1:?"Provide the input PLINK prefix"}
-OUT_DIR=${2:?"Provide the output directory"}
+# Step 1: Remove variants assigned to chromosomes 0, 24 and 26
+awk '$1=="0" || $1=="24" || $1=="26" {print $2}' genotype_data.bim > excluded_chromosomes.txt
 
-mkdir -p "$OUT_DIR/data" "$OUT_DIR/qc" "$OUT_DIR/lists"
-
-DATA="$OUT_DIR/data"
-QC="$OUT_DIR/qc"
-LISTS="$OUT_DIR/lists"
-
-module load plink/1.9
-
-# Remove variants assigned to non-analysis chromosome codes.
-awk '$1=="0" || $1=="24" || $1=="26" {print $2}' \
-  "${INPUT_PREFIX}.bim" > "$LISTS/non_analysis_chromosomes.txt"
-
-plink \
-  --bfile "$INPUT_PREFIX" \
-  --exclude "$LISTS/non_analysis_chromosomes.txt" \
+plink --bfile genotype_data \
+  --exclude excluded_chromosomes.txt \
   --make-bed \
-  --out "$DATA/autosomal_and_x_input"
+  --out genotype_no_chr0_24_26
 
-# Record missingness and differential missingness before filtering.
-plink \
-  --bfile "$DATA/autosomal_and_x_input" \
-  --missing \
-  --out "$QC/pre_filter_missingness"
+# Step 2: Report variant missingness, differential missingness, MAF and HWE
+plink --bfile genotype_no_chr0_24_26 --missing --out initial_variant_missingness
+plink --bfile genotype_no_chr0_24_26 --test-missing --out initial_differential_missingness
+plink --bfile genotype_no_chr0_24_26 --freq --out initial_maf
+plink --bfile genotype_no_chr0_24_26 --hardy --out initial_hwe
 
-plink \
-  --bfile "$DATA/autosomal_and_x_input" \
-  --test-missing \
-  --out "$QC/pre_filter_differential_missingness"
+# Step 3: List variants failing the initial variant-level thresholds
+awk 'NR>1 && $5>0.03 {print $2}' initial_variant_missingness.lmiss > variant_missingness_exclusions.txt
+awk 'NR>1 && $5<0.01 {print $2}' initial_maf.frq > low_maf_exclusions.txt
+awk 'NR>1 && $9<1e-6 {print $2}' initial_hwe.hwe > hwe_exclusions.txt
 
-awk 'NR>1 && $5<0.05 {print $2}' \
-  "$QC/pre_filter_differential_missingness.missing" \
-  > "$LISTS/differential_missingness_fail.txt"
+# Step 4: List variants with differential missingness between cases and controls
+awk 'NR>1 && $5<0.05 {print $2}' initial_differential_missingness.missing > differential_missingness_exclusions.txt
 
-# Variant-level QC: missingness >3%, MAF <1%, HWE p<1e-6,
-# and differential missingness p<0.05.
-plink \
-  --bfile "$DATA/autosomal_and_x_input" \
+# Step 5: Apply the first round of variant-level filtering
+plink --bfile genotype_no_chr0_24_26 \
   --geno 0.03 \
   --maf 0.01 \
   --hwe 1e-6 \
-  --exclude "$LISTS/differential_missingness_fail.txt" \
   --make-bed \
-  --out "$DATA/variant_qc"
+  --out variant_qc_round1
 
-# Generate participant missingness and heterozygosity statistics.
-plink --bfile "$DATA/variant_qc" --missing --out "$QC/participant_missingness"
-plink --bfile "$DATA/variant_qc" --het --out "$QC/participant_heterozygosity"
-
-# Exclude participant missingness failures (>1%).
-awk 'NR>1 && $6>0.01 {print $1, $2}' \
-  "$QC/participant_missingness.imiss" > "$LISTS/missingness_fail.txt"
-
-plink \
-  --bfile "$DATA/variant_qc" \
-  --remove "$LISTS/missingness_fail.txt" \
+# Step 6: Repeat variant-level filtering to confirm thresholds are met
+plink --bfile variant_qc_round1 \
+  --geno 0.03 \
+  --maf 0.01 \
+  --hwe 1e-6 \
   --make-bed \
-  --out "$DATA/participant_missingness_qc"
+  --out variant_qc_round2
 
-# Heterozygosity failures were defined as observations outside three standard
-# deviations of the cohort mean in R and supplied as a two-column PLINK list.
-if [[ -s "$LISTS/heterozygosity_fail.txt" ]]; then
-  plink \
-    --bfile "$DATA/participant_missingness_qc" \
-    --remove "$LISTS/heterozygosity_fail.txt" \
-    --make-bed \
-    --out "$DATA/heterozygosity_qc"
-else
-  echo "Missing $LISTS/heterozygosity_fail.txt" >&2
-  exit 1
-fi
-
-# Assess sex concordance and remove discordant participants.
-plink --bfile "$DATA/heterozygosity_qc" --check-sex --out "$QC/sex_check"
-awk 'NR>1 && $5=="PROBLEM" {print $1, $2}' \
-  "$QC/sex_check.sexcheck" > "$LISTS/sex_discordance_fail.txt"
-
-plink \
-  --bfile "$DATA/heterozygosity_qc" \
-  --remove "$LISTS/sex_discordance_fail.txt" \
+# Step 7: Exclude variants with differential missingness
+plink --bfile variant_qc_round2 \
+  --exclude differential_missingness_exclusions.txt \
   --make-bed \
-  --out "$DATA/individual_qc"
+  --out variant_qc_no_differential_missingness
 
-# LD-pruned data are used only to assess relatedness and population structure.
-plink \
-  --bfile "$DATA/individual_qc" \
-  --exclude "$LISTS/high_ld_hg19.txt" --range \
+# Step 8: Recheck differential missingness and remove any remaining variants
+plink --bfile variant_qc_no_differential_missingness \
+  --test-missing \
+  --out differential_missingness_check1
+awk 'NR>1 && $5<0.05 {print $2}' differential_missingness_check1.missing > differential_missingness_exclusions2.txt
+
+plink --bfile variant_qc_no_differential_missingness \
+  --exclude differential_missingness_exclusions2.txt \
+  --make-bed \
+  --out variant_qc_round3
+
+# Step 9: Reapply variant-level filters after differential-missingness removal
+plink --bfile variant_qc_round3 \
+  --geno 0.03 \
+  --maf 0.01 \
+  --hwe 1e-6 \
+  --make-bed \
+  --out variant_qc_round4
+
+# Step 10: Check participant missingness and heterozygosity
+plink --bfile variant_qc_round4 --missing --out participant_qc
+plink --bfile variant_qc_round4 --het --out participant_qc
+
+# Step 11: Identify participants with >1% missing genotypes or heterozygosity
+#          more than 3 standard deviations from the cohort mean; save a QC plot
+Rscript genotype_heterozygosity_qc.R participant_qc.imiss participant_qc.het participant_exclusions.txt heterozygosity_vs_missingness.png
+
+# Step 12: Remove participant-level QC failures
+plink --bfile variant_qc_round4 \
+  --remove participant_exclusions.txt \
+  --make-bed \
+  --out participant_qc_removed
+
+# Step 13: Reapply variant-level filters after participant exclusions
+plink --bfile participant_qc_removed \
+  --geno 0.03 \
+  --maf 0.01 \
+  --hwe 1e-6 \
+  --make-bed \
+  --out variant_qc_after_participant1
+
+# Step 14: Check and remove differential-missingness variants again
+plink --bfile variant_qc_after_participant1 --test-missing --out differential_missingness_check2
+awk 'NR>1 && $5<0.05 {print $2}' differential_missingness_check2.missing > differential_missingness_exclusions3.txt
+
+plink --bfile variant_qc_after_participant1 \
+  --exclude differential_missingness_exclusions3.txt \
+  --make-bed \
+  --out variant_qc_after_participant2
+
+# Step 15: Check reported and genetically inferred sex
+plink --bfile variant_qc_after_participant2 --check-sex --out sex_concordance
+awk 'NR>1 && $5=="PROBLEM" {print $1, $2}' sex_concordance.sexcheck > sex_discordance_exclusions.txt
+
+plink --bfile variant_qc_after_participant2 \
+  --remove sex_discordance_exclusions.txt \
+  --make-bed \
+  --out genotype_sex_qc
+
+# Step 16: Reapply variant-level filters after sex exclusions
+plink --bfile genotype_sex_qc \
+  --geno 0.03 \
+  --maf 0.01 \
+  --hwe 1e-6 \
+  --make-bed \
+  --out variant_qc_after_sex
+
+# Step 17: Check and remove differential-missingness variants again
+plink --bfile variant_qc_after_sex --test-missing --out differential_missingness_check3
+awk 'NR>1 && $5<0.05 {print $2}' differential_missingness_check3.missing > differential_missingness_exclusions4.txt
+
+plink --bfile variant_qc_after_sex \
+  --exclude differential_missingness_exclusions4.txt \
+  --make-bed \
+  --out genotype_before_relatedness
+
+# Step 18: Prune variants for relatedness assessment and PCA
+plink --bfile genotype_before_relatedness \
+  --exclude high_ld_regions.txt \
+  --range \
   --indep-pairwise 50 5 0.2 \
-  --out "$QC/ld_pruning"
+  --out ld_pruning
 
-plink \
-  --bfile "$DATA/individual_qc" \
-  --extract "$QC/ld_pruning.prune.in" \
+plink --bfile genotype_before_relatedness \
+  --extract ld_pruning.prune.in \
   --make-bed \
-  --out "$DATA/ld_pruned"
+  --out genotype_ld_pruned
 
-plink --bfile "$DATA/ld_pruned" --genome --out "$QC/relatedness"
-awk 'NR>1 && $10>0.1875 {print $1, $2, $3, $4, $10}' \
-  "$QC/relatedness.genome" > "$QC/related_pairs_pi_hat_gt_0.1875.txt"
+# Step 19: Identify related participant pairs
+plink --bfile genotype_ld_pruned --genome --out relatedness
+awk 'NR>1 && $10>0.1875 {print $1, $2}' relatedness.genome | sort -u > related_participants_to_remove.txt
 
-# The removal list is selected after reviewing the related pairs. Apply it to
-# the full QC dataset, not to the LD-pruned marker subset.
-if [[ -s "$LISTS/related_remove.txt" ]]; then
-  plink \
-    --bfile "$DATA/individual_qc" \
-    --remove "$LISTS/related_remove.txt" \
-    --make-bed \
-    --out "$DATA/final_unrelated_qc"
-else
-  echo "Missing $LISTS/related_remove.txt" >&2
-  exit 1
-fi
+# Step 20: Remove the first-listed participant from each related pair
+plink --bfile genotype_before_relatedness \
+  --remove related_participants_to_remove.txt \
+  --make-bed \
+  --out genotype_unrelated
 
-# Generate PCA covariates from unrelated, LD-pruned participants.
-plink \
-  --bfile "$DATA/ld_pruned" \
-  --remove "$LISTS/related_remove.txt" \
+# Step 21: Reapply variant-level filters after relatedness exclusions
+plink --bfile genotype_unrelated \
+  --geno 0.03 \
+  --maf 0.01 \
+  --hwe 1e-6 \
+  --make-bed \
+  --out genotype_final_qc
+
+# Step 22: Check and remove differential-missingness variants in the final data
+plink --bfile genotype_final_qc --test-missing --out final_differential_missingness
+awk 'NR>1 && $5<0.05 {print $2}' final_differential_missingness.missing > final_differential_missingness_exclusions.txt
+
+plink --bfile genotype_final_qc \
+  --exclude final_differential_missingness_exclusions.txt \
+  --make-bed \
+  --out genotype_final
+
+# Step 23: Generate principal components for downstream analyses
+plink --bfile genotype_final \
+  --exclude high_ld_regions.txt \
+  --range \
+  --indep-pairwise 50 5 0.2 \
+  --out final_ld_pruning
+
+plink --bfile genotype_final \
+  --extract final_ld_pruning.prune.in \
   --pca 20 \
-  --out "$QC/pca"
-
-echo "Genotype quality control completed"
+  --out genotype_principal_components
